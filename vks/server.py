@@ -22,7 +22,7 @@ from .auth import Auth
 from .config import Settings, load_settings
 from .courses import CourseStore, safe_child
 from .deep_notes import DeepNoteError, DeepNoteService, DeepNoteUnavailable
-from .production import ProductionError, ProductionService
+from .production import NotFound, ProductionError, ProductionService
 from .state import StateStore
 from .workflows import WorkflowService
 
@@ -198,6 +198,33 @@ RUNTIME: Runtime
 class Handler(BaseHTTPRequestHandler):
     server_version = "VideoKnowledgeStudio/0.2.8"
 
+    # Path -> verbs. Kept next to the handler so the 405 `Allow` header and the
+    # cross-method fallbacks below describe the same routing table that
+    # `api/openapi.yaml` publishes; contract tests compare the two.
+    GET_PATHS = frozenset({
+        "/api/projects",
+        "/api/ai/status",
+        "/api/ai/job",
+        "/api/production/modes",
+        "/api/production/projects",
+        "/api/production/project",
+        "/api/production/template",
+        "/api/production/job",
+        "/api/workflows",
+        "/api/workflows/item",
+        "/api/knowledge",
+        "/api/knowledge/deep",
+        "/api/knowledge/course-graph",
+    })
+    POST_PATHS = frozenset({
+        "/api/login",
+        "/api/logout",
+        "/api/reload",
+        "/api/annotations",
+        "/api/revisions",
+        "/api/knowledge/deep",
+    })
+
     def log_message(self, fmt, *args):
         print(f"[{time.strftime('%H:%M:%S')}] {fmt % args}", flush=True)
 
@@ -227,6 +254,7 @@ class Handler(BaseHTTPRequestHandler):
         cookie: str | None = None,
         etag: str | None = None,
         cache_control: str = "no-store",
+        extra_headers: dict[str, str] | None = None,
     ):
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         encoded = self._accepts_gzip() and len(raw) >= 1024
@@ -238,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
             cookie=cookie,
             etag=etag,
             cache_control=cache_control,
+            extra_headers=extra_headers,
         )
 
     def _send_json_bytes(
@@ -248,6 +277,7 @@ class Handler(BaseHTTPRequestHandler):
         cookie: str | None = None,
         etag: str | None = None,
         cache_control: str = "no-store",
+        extra_headers: dict[str, str] | None = None,
     ):
         if etag and self._etag_matches(etag):
             self._send_not_modified(etag, cache_control)
@@ -267,6 +297,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         if cookie:
             self.send_header("Set-Cookie", cookie)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -384,10 +416,21 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError(str(exc)) from exc
 
     def do_POST(self):
+        try:
+            return self._post()
+        except NotFound as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, 404)
+        except (ValueError, KeyError, ProductionError) as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, 400)
+
+    def _post(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/api/login":
             body = self._body()
-            if RUNTIME.auth.verify(str(body.get("password") or "")):
+            password = body.get("password")
+            if "password" in body and not isinstance(password, str):
+                return self._send_json({"ok": False, "error": "password must be a string"}, 400)
+            if RUNTIME.auth.verify(password or ""):
                 token = RUNTIME.auth.issue()
                 cookie = f"vks_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"
                 return self._send_json({"ok": True, "token": token}, cookie=cookie)
@@ -506,11 +549,84 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("confirmed") is not True:
                     raise ProductionError("explicit confirmation is required")
                 return self._send_json({"ok": True, "workflow": RUNTIME.workflows.acknowledge_stopped(str(body.get("id") or ""))})
+            if path in self.GET_PATHS and path not in self.POST_PATHS:
+                return self._not_allowed()
             return self._send_json({"ok": False, "error": "not found"}, 404)
         except (ValueError, KeyError, ProductionError) as exc:
             return self._send_json({"ok": False, "error": str(exc)}, 400)
 
+    @classmethod
+    def allowed_methods(cls, path: str) -> str:
+        """Verbs this path actually serves, for the 405 ``Allow`` header."""
+        get_ok = path in cls.GET_PATHS or path.startswith("/media/")
+        post_ok = path in cls.POST_PATHS
+        if get_ok and post_ok:
+            return "GET, POST"
+        if post_ok:
+            return "POST"
+        if get_ok:
+            return "GET"
+        return "GET, POST"
+
+    def _drain_body(self) -> None:
+        """Consume an unread request body so the 405 response is not truncated.
+
+        Answering before the client finishes writing makes the socket reset on
+        some clients (curl reports "connection aborted" instead of showing the
+        status). Dropping bytes off the wire first keeps the reply readable.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            return
+        if 0 < length <= 2 * 1024 * 1024:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+
+    def _not_allowed(self):
+        self._drain_body()
+        path = urllib.parse.urlparse(self.path).path
+        self._send_json(
+            {"ok": False, "error": f"method not allowed: {self.command}"},
+            405,
+            extra_headers={"Allow": self.allowed_methods(path)},
+        )
+
+    def _method_not_allowed(self):
+        """Answer every unsupported verb with 405 instead of http.server's 501.
+
+        ``BaseHTTPRequestHandler`` falls back to ``501 Unsupported method`` for
+        verbs it has no ``do_*`` method for. That is a server-side error for
+        what is really a client mistake, and it also breaks contract tests
+        that expect methods outside the published surface to be rejected with
+        ``405`` plus an ``Allow`` header.
+        """
+        self._not_allowed()
+
+    def __getattr__(self, name: str):
+        """Reject every verb without an explicit ``do_*`` handler with 405.
+
+        ``BaseHTTPRequestHandler`` answers ``501 Not Implemented`` for verbs it
+        cannot dispatch, including non-standard ones such as ``QUERY`` or
+        ``PROPFIND``. Choosing an unsupported method is a client error, so the
+        handler falls back to 405 plus an ``Allow`` header instead of turning
+        it into a server-side failure.
+        """
+        if name.startswith("do_"):
+            return self._method_not_allowed
+        raise AttributeError(name)
+
     def do_GET(self):
+        try:
+            return self._get()
+        except NotFound as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, 404)
+        except (ValueError, KeyError, ProductionError) as exc:
+            return self._send_json({"ok": False, "error": str(exc)}, 400)
+
+    def _get(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = self._query()
@@ -683,6 +799,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._send_file(None)
             return self._send_file(file_path)
+        if path in self.POST_PATHS and path not in self.GET_PATHS:
+            return self._not_allowed()
         return self._send_json({"ok": False, "error": "not found"}, 404)
 
 

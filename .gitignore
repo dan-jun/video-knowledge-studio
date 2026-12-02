@@ -37,3 +37,6 @@ production/promo/music/
 Thumbs.db
 .idea/
 .vscode/
+
+.mutation-work/
+.schemathesis/

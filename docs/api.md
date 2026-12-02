@@ -212,3 +212,23 @@ Notable statuses: 400 invalid request/course data, 401 authentication required,
 - No API rate limiter.
 - AI jobs are in memory and are lost on process restart.
 - No upload endpoint; course media is read from configured local packs.
+
+## Machine-readable contract
+
+`api/openapi.yaml` describes the JSON endpoints above for tooling. CI fuzzes it
+on every push with Schemathesis; see [quality-gates.md](quality-gates.md) for the
+full picture.
+
+Conventions the contract pins down, and which the server is tested against:
+
+* A malformed request body answers `400` with `{"ok": false, "error": "..."}`.
+  It never drops the connection.
+* A well-formed identifier that matches no stored resource answers `404`;
+  a malformed identifier (wrong shape, too long, path traversal) answers `400`.
+* A verb a path does not serve answers `405` with an `Allow` header listing the
+  verbs it does serve. `http.server`'s default `501` is no longer used.
+* `/media/*` streams binary bodies from disk and is intentionally outside the
+  contract; the unit suite covers it.
+
+Change the YAML in the same commit as any endpoint change - the `contract` job
+in `ci.yml` is what keeps this page and the server honest.

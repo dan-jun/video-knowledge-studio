@@ -77,6 +77,62 @@ class ServerTests(unittest.TestCase):
         self.assertIn("Raft", raft["episode"]["title"])
         self.assertTrue(raft["episode"]["terms"])
 
+    def test_missing_production_resources_return_json_errors(self):
+        for path in ("/api/production/project?id=missing", "/api/production/template?name=missing"):
+            with self.assertRaises(urllib.error.HTTPError) as raised:
+                urllib.request.urlopen(self.base + path, timeout=20)
+            self.assertEqual(raised.exception.code, 404, path)
+            payload = json.loads(raised.exception.read())
+            self.assertFalse(payload["ok"])
+
+        malformed = "/api/production/project?id=../escape"
+        with self.assertRaises(urllib.error.HTTPError) as raised_bad:
+            urllib.request.urlopen(self.base + malformed, timeout=20)
+        self.assertEqual(raised_bad.exception.code, 400)
+        self.assertFalse(json.loads(raised_bad.exception.read())["ok"])
+
+    def test_malformed_json_and_unsupported_methods_return_json_errors(self):
+        request = urllib.request.Request(
+            self.base + "/api/login",
+            data=b"\x00",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as raised:
+            urllib.request.urlopen(request, timeout=20)
+        self.assertEqual(raised.exception.code, 400)
+        self.assertFalse(json.loads(raised.exception.read())["ok"])
+
+        # A non-string password must not be coerced into the disabled-auth path.
+        array_password = urllib.request.Request(
+            self.base + "/api/login",
+            data=json.dumps({"password": []}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as raised_array:
+            urllib.request.urlopen(array_password, timeout=20)
+        self.assertEqual(raised_array.exception.code, 400)
+
+        unsupported = urllib.request.Request(self.base + "/api/projects", method="TRACE")
+        with self.assertRaises(urllib.error.HTTPError) as raised_method:
+            urllib.request.urlopen(unsupported, timeout=20)
+        self.assertEqual(raised_method.exception.code, 405)
+        self.assertEqual(raised_method.exception.headers.get("Allow"), "GET")
+
+        # A verb the path never serves is 405 too, not a 404 fallthrough.
+        wrong_verb = urllib.request.Request(self.base + "/api/production/job?id=x", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as raised_wrong:
+            urllib.request.urlopen(wrong_verb, timeout=20)
+        self.assertEqual(raised_wrong.exception.code, 405)
+        self.assertEqual(raised_wrong.exception.headers.get("Allow"), "GET")
+
+        wrong_verb_post_only = urllib.request.Request(self.base + "/api/reload", method="GET")
+        with self.assertRaises(urllib.error.HTTPError) as raised_post_only:
+            urllib.request.urlopen(wrong_verb_post_only, timeout=20)
+        self.assertEqual(raised_post_only.exception.code, 405)
+        self.assertEqual(raised_post_only.exception.headers.get("Allow"), "POST")
+
     def test_star_map_static_asset(self):
         request = urllib.request.Request(
             self.base + "/star_map.js?v=20261122-efficiency1",

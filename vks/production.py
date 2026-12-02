@@ -21,6 +21,15 @@ class ProductionError(ValueError):
     pass
 
 
+class NotFound(ProductionError):
+    """A well-formed identifier that does not resolve to stored data.
+
+    The HTTP layer maps this to 404 while any other ``ProductionError`` stays
+    a 400, so "you asked for a name that is malformed" and "you asked for a
+    project that is not here" stop looking like the same client mistake.
+    """
+
+
 class ProductionService:
     """Manage local remix/course/scipop projects and their subprocess jobs."""
 
@@ -104,7 +113,7 @@ class ProductionService:
             raise ProductionError("invalid template name")
         path = self.specs / f"{name}.json"
         if not path.is_file():
-            raise ProductionError("template not found")
+            raise NotFound("template not found")
         return json.loads(path.read_text(encoding="utf-8"))
 
     def _project(self, project_id: str) -> Path:
@@ -112,7 +121,7 @@ class ProductionService:
             raise ProductionError("invalid project id")
         path = (self.projects / project_id).resolve()
         if path.parent != self.projects.resolve() or not path.is_dir():
-            raise ProductionError("project not found")
+            raise NotFound("project not found")
         return path
 
     @staticmethod

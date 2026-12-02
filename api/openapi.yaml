@@ -1,0 +1,746 @@
+openapi: 3.0.3
+info:
+  title: Video Knowledge Studio HTTP API
+  version: 0.2.8
+  description: |
+    Contract for the JSON endpoints served by `python -m vks`.
+
+    This document is the machine-readable half of the API tests: CI runs
+    Schemathesis against a live server started with `VKS_AI_PROVIDER=mock`
+    and an empty `VKS_PASSWORD` (so the auth guard is disabled), and fails
+    the build on any response that does not match what is declared here.
+
+    Scope notes:
+
+    - Every status code below was verified against a running server, not
+      guessed. Media endpoints (`/media/*`) are deliberately excluded: they
+      stream binary bodies parsed from disk and are covered by the unit
+      suite instead.
+    - Endpoints that start long-lived background jobs
+      (`/api/production/create|save|action|cancel`, `/api/ai/ask`,
+      `/api/knowledge/deep` via POST, `/api/workflows/*`) are excluded so
+      fuzzing cannot spawn worker processes on CI.
+    - `id`/`name` query parameters that do not resolve to an existing
+      resource must answer with the JSON error bodies declared here. A
+      dropped connection (no HTTP status) fails the run.
+
+servers:
+  - url: http://127.0.0.1:7870
+    description: Default local server
+
+paths:
+  /api/login:
+    post:
+      summary: Exchange the studio password for a session cookie
+      operationId: login
+      requestBody:
+        required: false
+        description: |
+          Optional on purpose: the studio treats an absent body as an empty
+          password, which only succeeds when the server runs with `VKS_PASSWORD`
+          unset (the auth-off mode used by the unit tests and by CI here).
+          When a password is configured, a missing body answers 401 like any
+          other wrong password.
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+      responses:
+        "200":
+          description: Password accepted; the response also sets the `vks_session` cookie.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, token]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                  token:
+                    type: string
+                additionalProperties: true
+        "400":
+          description: Body is not a JSON object (malformed or non-object JSON).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          description: Wrong password.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/logout:
+    post:
+      summary: Clear the session cookie
+      operationId: logout
+      responses:
+        "200":
+          description: Cookie cleared.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+                    enum: [true]
+                additionalProperties: true
+
+  /api/reload:
+    post:
+      summary: Re-scan the packs directory and rebuild the episode index
+      operationId: reload
+      responses:
+        "200":
+          description: Reload finished.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, projects]
+                properties:
+                  ok:
+                    type: boolean
+                  projects:
+                    type: integer
+                    minimum: 0
+                additionalProperties: true
+
+  /api/projects:
+    get:
+      summary: List episodes across every course pack
+      operationId: listProjects
+      responses:
+        "200":
+          description: Episode summaries, ordered by course.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/EpisodeSummary"
+
+  /api/ai/status:
+    get:
+      summary: Report whether the AI tutor backend is usable
+      operationId: aiStatus
+      responses:
+        "200":
+          description: Tutor availability and backend name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, available, provider]
+                properties:
+                  ok:
+                    type: boolean
+                  available:
+                    type: boolean
+                  provider:
+                    type: string
+                  offline:
+                    type: boolean
+                additionalProperties: true
+
+  /api/production/modes:
+    get:
+      summary: Production pipeline modes, dependencies and spec templates
+      operationId: productionModes
+      responses:
+        "200":
+          description: Mode metadata used by the production UI.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, modes]
+                properties:
+                  ok:
+                    type: boolean
+                  modes:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  dependencies:
+                    type: object
+                    additionalProperties: true
+                  templates:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                additionalProperties: true
+
+  /api/production/projects:
+    get:
+      summary: List production projects
+      operationId: productionListProjects
+      responses:
+        "200":
+          description: Summaries of every production project on disk.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, projects]
+                properties:
+                  ok:
+                    type: boolean
+                  projects:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                additionalProperties: true
+
+  /api/production/project:
+    get:
+      summary: Read one production project, including its spec.json
+      operationId: productionProject
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Project summary plus spec.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, project]
+                properties:
+                  ok:
+                    type: boolean
+                  project:
+                    nullable: true
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        "400":
+          description: Malformed project id (wrong shape, too long, path traversal).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Well-formed id that no stored project matches.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/production/template:
+    get:
+      summary: Read one production spec template
+      operationId: productionTemplate
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 80
+            pattern: "^[A-Za-z0-9_-]+$"
+      responses:
+        "200":
+          description: Template spec body.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, spec]
+                properties:
+                  ok:
+                    type: boolean
+                  spec:
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        "400":
+          description: Malformed template name.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Well-formed name that no spec template matches.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/production/job:
+    get:
+      summary: Read one production job record
+      operationId: productionJob
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Job record.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, job]
+                properties:
+                  ok:
+                    type: boolean
+                  job:
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        "404":
+          description: No such job.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/workflows:
+    get:
+      summary: List production workflows, optionally filtered by project
+      operationId: listWorkflows
+      parameters:
+        - name: project
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Workflow summaries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, workflows]
+                properties:
+                  ok:
+                    type: boolean
+                  workflows:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                additionalProperties: true
+
+  /api/workflows/item:
+    get:
+      summary: Read one workflow record
+      operationId: workflowItem
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Workflow record.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, workflow]
+                properties:
+                  ok:
+                    type: boolean
+                  workflow:
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        "404":
+          description: No such workflow.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/ai/job:
+    get:
+      summary: Poll one AI tutoring job
+      operationId: aiJob
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Job is running, or finished and attached.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+                  status:
+                    type: string
+                additionalProperties: true
+        "404":
+          description: No such job.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: The job finished with an upstream AI error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/knowledge:
+    get:
+      summary: Read one episode's knowledge notes plus UI state
+      operationId: readKnowledge
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: Knowledge payload for the episode.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, episode, index, state, ai]
+                properties:
+                  ok:
+                    type: boolean
+                  episode:
+                    $ref: "#/components/schemas/Episode"
+                  index:
+                    $ref: "#/components/schemas/EpisodeIndex"
+                  state:
+                    type: object
+                    additionalProperties: true
+                  ai:
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        "404":
+          description: No such episode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/knowledge/deep:
+    get:
+      summary: Read the cached deep note for an episode
+      operationId: readDeepNote
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: "Cached note, or `note: null` when nothing is cached yet."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, note]
+                properties:
+                  ok:
+                    type: boolean
+                  note:
+                    nullable: true
+                    type: object
+                    additionalProperties: true
+                  reason:
+                    type: string
+                additionalProperties: true
+        "404":
+          description: No such episode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+    post:
+      summary: Start deep-note generation for one episode
+      operationId: startDeepNote
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id:
+                  type: string
+                force:
+                  type: boolean
+              additionalProperties: true
+      responses:
+        "200":
+          description: A cached note was returned instead of starting work.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+                additionalProperties: true
+        "202":
+          description: Generation job accepted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+                additionalProperties: true
+        "400":
+          description: Body is not a JSON object.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such episode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: The episode cannot produce deep notes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: Deep notes need a configured AI provider.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/knowledge/course-graph:
+    get:
+      summary: Read the cached course graph for an episode's course
+      operationId: readCourseGraph
+      parameters:
+        - $ref: "#/components/parameters/ResourceId"
+      responses:
+        "200":
+          description: "Course graph, or `graph: null` when not generated yet."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, graph]
+                properties:
+                  ok:
+                    type: boolean
+                  graph:
+                    nullable: true
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        "404":
+          description: No such episode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/annotations:
+    post:
+      summary: Append, update or delete one annotation on an episode block
+      operationId: writeAnnotation
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, text]
+              description: |
+                Create path only. Deleting an annotation uses `act: "del"`
+                with `annotationId` and is exercised by the unit suite.
+              properties:
+                id:
+                  type: string
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 1200
+                  pattern: "\\S"
+                kid:
+                  type: string
+                kind:
+                  type: string
+                time:
+                  type: number
+              additionalProperties: true
+      responses:
+        "200":
+          description: Updated annotation state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, state]
+                properties:
+                  ok:
+                    type: boolean
+                  state:
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        "400":
+          description: The annotation payload is empty or malformed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such episode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/revisions:
+    post:
+      summary: Replace or undo one knowledge-block revision
+      operationId: writeRevision
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, draft]
+              description: |
+                Apply path only. `act: "undo"` needs an applied `revisionId`
+                and is exercised by the unit suite.
+              properties:
+                id:
+                  type: string
+                draft:
+                  type: object
+                  required: [kid, replacement]
+                  properties:
+                    kid:
+                      type: string
+                      minLength: 1
+                      maxLength: 160
+                    replacement:
+                      type: string
+                      minLength: 1
+                    original:
+                      type: string
+                    reason:
+                      type: string
+                    before:
+                      type: string
+                  additionalProperties: true
+              additionalProperties: true
+      responses:
+        "200":
+          description: Updated revision state.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, state]
+                properties:
+                  ok:
+                    type: boolean
+                  state:
+                    type: object
+                    additionalProperties: true
+                additionalProperties: true
+        "400":
+          description: The revision payload is empty or malformed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: No such episode.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+components:
+  parameters:
+    ResourceId:
+      name: id
+      in: query
+      required: true
+      description: Resource identifier. Unknown ids must produce the declared JSON error.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 81
+        pattern: "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+  schemas:
+    Error:
+      type: object
+      required: [ok, error]
+      properties:
+        ok:
+          type: boolean
+          enum: [false]
+        error:
+          type: string
+      additionalProperties: true
+    EpisodeIndex:
+      type: object
+      description: Course index payload (chapters, episode map, license, network).
+      additionalProperties: true
+    Episode:
+      type: object
+      required: [id, title]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        courseId:
+          type: string
+        chapter:
+          type: string
+        duration:
+          type: number
+      additionalProperties: true
+    EpisodeSummary:
+      type: object
+      required: [id, title]
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        courseTitle:
+          type: string
+        chapter:
+          type: string
+        minutes:
+          type: number
+        pages:
+          type: integer
+        kind:
+          type: string
+        quality:
+          type: string
+        segments:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+      additionalProperties: true

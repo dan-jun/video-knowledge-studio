@@ -23,6 +23,54 @@ jobs:
       - run: node --check web/production.js
       - run: node --check production/promo/record_product.mjs
 
+  contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package and Schemathesis
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pip install "schemathesis==4.34.4"
+      - name: Start the API in contract mode
+        run: |
+          export VKS_DATA="$(mktemp -d)"
+          export VKS_AI_PROVIDER=mock VKS_PASSWORD="" VKS_HOST=127.0.0.1 VKS_PORT=17870
+          nohup python -m vks > contract-server.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:17870/login.html >/dev/null; then
+              echo "API is up"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat contract-server.log
+          exit 1
+      - name: "Contract tests: read surface (examples + coverage + fuzzing)"
+        run: |
+          schemathesis run api/openapi.yaml -u http://127.0.0.1:17870 \
+            --max-time 120 --workers 4 \
+            --exclude-operation-id writeAnnotation \
+            --exclude-operation-id writeRevision \
+            --exclude-operation-id startDeepNote
+      - name: "Contract tests: write surface (examples + fuzzing)"
+        # The coverage phase probes unicode-whitespace edge values (for example
+        # U+0085) that the studio deliberately trims before the "annotation is
+        # empty" check; Python treats them as whitespace while the JavaScript
+        # regex engine behind OpenAPI's `pattern` does not. The two write
+        # operations are therefore fuzzed without that phase, and the
+        # whitespace-only rejection itself is covered by the unit suite.
+        run: |
+          schemathesis run api/openapi.yaml -u http://127.0.0.1:17870 \
+            --max-time 60 --workers 4 --phases examples,fuzzing \
+            --include-operation-id writeAnnotation \
+            --include-operation-id writeRevision
+      - name: Server log on failure
+        if: failure()
+        run: cat contract-server.log || true
+
   docker:
     runs-on: ubuntu-latest
     steps:
