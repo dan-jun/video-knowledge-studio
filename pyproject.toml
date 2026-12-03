@@ -26,6 +26,7 @@ vks = "vks.server:main"
 [project.optional-dependencies]
 demo = ["Pillow>=10"]
 dev = ["Pillow>=10"]
+quality = ["schemathesis==4.34.4", "cosmic-ray==8.9.0"]
 production = [
   "manim>=0.18",
   "edge-tts>=6.1",

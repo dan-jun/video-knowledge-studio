@@ -18,6 +18,21 @@ api/openapi.yaml                   the contract the API job runs against
 scripts/mutation_score.py          picks modules, runs cosmic-ray, enforces a floor
 ```
 
+## Local setup
+
+Both test tools are a development-only extra; they are never installed by the
+Docker image and the studio runs without them:
+
+```bash
+python -m venv .venv                       # or: uv venv .venv
+.venv\Scripts\activate                     # Windows; macOS/Linux: . .venv/bin/activate
+python -m pip install -e ".[dev,quality]"
+```
+
+`.venv/` is already ignored by git, so the environment stays out of the
+repository. `dev` carries the test dependencies (`Pillow`); `quality` adds
+Schemathesis and cosmic-ray.
+
 ## 1. AI review (`ocr-review.yml`)
 
 Triggers on `pull_request_target` (opened, synchronized, reopened) and on
